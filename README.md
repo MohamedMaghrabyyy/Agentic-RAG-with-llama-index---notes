@@ -259,3 +259,230 @@ With function calling, we can extend this setup by exposing parameterized functi
 - **Tool definitions:** The LLM receives the function's name, description, and parameter information, not its implementation.
 - **Metadata Filtering:** Metadata can be attached to nodes and used to filter retrieval.
 - **Dynamic Filtering:** Function arguments allow the LLM to infer metadata filters from the user's query, while the actual filtering logic remains in Python/LlamaIndex.
+
+# Agentic RAG with LlamaIndex — Agent Reasoning Loop
+
+## Overview
+
+So far, queries have been handled in a single forward pass: given a query, the LLM selects the appropriate tool, passes the required parameters, and returns a response.
+
+However, this is limiting when dealing with complex queries that require multiple steps or vague queries that need clarification.
+
+An agent introduces a **reasoning loop** that allows it to:
+- Break down complex queries into smaller tasks.
+- Execute multiple tool calls.
+- Use previous results to decide what to do next.
+- Maintain conversation history.
+- Incorporate additional user input during execution.
+
+In this lesson, we use LlamaIndex's `FunctionCallingAgentWorker` and `AgentRunner`.
+
+## Agent Architecture
+
+In LlamaIndex, an agent consists of two main components:
+
+### Agent Worker
+
+The `FunctionCallingAgentWorker` is responsible for executing the next step of a task.
+
+Given the existing conversation history, memory, task state, and current user input, it:
+1. Uses function calling to decide which tool to call next.
+2. Calls the selected tool with the appropriate arguments.
+3. Evaluates the result and decides whether another tool call is needed or whether it can return a final response.
+
+The worker is provided with the available tools and the LLM.
+
+### Agent Runner
+
+The `AgentRunner` acts as the overall task dispatcher and orchestrator.
+
+It is responsible for:
+- Creating and managing tasks.
+- Orchestrating the execution of the agent worker.
+- Tracking the steps performed for each task.
+- Managing the overall agent execution.
+- Returning the final response to the user.
+
+The agent runner provides the high-level interface for interacting with the agent.
+
+## Setting Up the Agent
+
+We use the same MetaGPT paper and the tools created in the previous lessons:
+
+- **Vector search tool:** Retrieves relevant nodes from the document.
+- **Summary tool:** Summarizes the document.
+
+We then initialize the function-calling agent worker and pass it the tools and LLM.
+
+```python
+agent_worker = FunctionCallingAgentWorker.from_tools(
+    [vector_tool, summary_tool],
+    llm=llm,
+    verbose=True
+)
+
+agent = AgentRunner(agent_worker)
+```
+
+The `verbose=True` option allows us to inspect intermediate outputs and tool calls.
+
+## High-Level Agent Interface
+
+The simplest way to interact with the agent is through `agent.query()` or `agent.chat()`.
+
+### Multi-Step Queries
+
+Consider the following query:
+
+> Tell me about the agent roles in MetaGPT and then how they communicate with each other.
+
+Instead of answering in a single forward pass, the agent breaks the question into steps:
+
+1. It first investigates the different agent roles in MetaGPT, using the summary tool.
+2. It uses the result and its reasoning to determine the next question: how the agents communicate with each other.
+3. It retrieves the relevant information using another tool.
+4. It combines the results and conversation history to generate the final response.
+
+This demonstrates how an agent can perform multiple tool calls and use intermediate results to decide what to do next.
+
+The tool selected is not necessarily always the most precise one. For example, the vector tool might provide more relevant context for a specific question than the summary tool. The agent's tool selection depends on the LLM's capabilities and judgment.
+
+### Inspecting Sources
+
+Similar to previous lessons, we can inspect `response.source_nodes` to trace the sources used to generate the response.
+
+This is particularly important for multi-step queries, where we want to understand which retrieved information contributed to the final answer.
+
+## Conversational Memory
+
+Calling `agent.query()` performs a one-off query and does not preserve conversational state.
+
+To maintain conversation history across interactions, we use `agent.chat()`.
+
+The agent maintains a conversational memory buffer. By default, this is a rolling buffer of conversation items that depends on the LLM's context window. The memory implementation can also be customized.
+
+This allows the agent to use previous messages when deciding what tool to call and what action to take next.
+
+### Example
+
+First, ask:
+
+> Tell me about the evaluation datasets used.
+
+The agent uses the summary tool to retrieve the evaluation datasets mentioned in MetaGPT.
+
+Then, ask a follow-up question:
+
+> Tell me the results over one of the above datasets.
+
+The agent understands that "one of the above datasets" refers to the previous conversation. It uses the conversation history to identify a dataset (HumanEval in this example), then calls the vector tool to retrieve the relevant results.
+
+The important point is that the agent uses both the current query and previous conversation history to determine its next action.
+
+## Low-Level Agent Interface
+
+LlamaIndex also provides a lower-level interface that allows us to control and inspect the execution of an agent step by step.
+
+This is useful for two main reasons:
+
+- **Debugging:** Inspect each execution step, understand where the agent fails, and experiment with different inputs.
+- **Steerability:** Inject user feedback or additional instructions while the agent is executing a larger task, rather than waiting for the entire task to finish.
+
+For example, an application could use an asynchronous queue to receive user input during execution and interrupt or modify the agent's ongoing task.
+
+### Creating a Task
+
+Instead of immediately querying the agent, we can create a task explicitly:
+
+```python
+task = agent.create_task(
+    "Tell me about the agent roles in MetaGPT and then how they communicate with each other."
+)
+```
+
+The returned task object contains the original input and additional state associated with the task.
+
+### Executing a Single Step
+
+We can execute one step at a time using the task ID:
+
+```python
+step_output = agent.run_step(task.task_id)
+```
+
+The agent executes the next step of the task and returns a step output.
+
+For the example query, the first step calls the summary tool to retrieve information about agent roles in MetaGPT. The agent then stops instead of completing the entire task.
+
+### Inspecting Task Progress
+
+We can inspect the completed steps:
+
+```python
+completed_steps = agent.get_completed_steps(task.task_id)
+```
+
+We can also inspect the upcoming steps:
+
+```python
+upcoming_steps = agent.get_upcoming_steps(task.task_id)
+```
+
+These methods allow us to inspect:
+- The number of completed steps.
+- The output produced so far.
+- The number of upcoming steps.
+- The task step objects and their inputs.
+
+In the example, the upcoming step has no explicit external input because the agent can generate its next action from the existing conversation history and task state.
+
+This means we can pause execution at any point and inspect intermediate results without completing the entire agent workflow.
+
+### Injecting User Input During Execution
+
+One of the most useful features of the low-level interface is the ability to inject additional user input while a task is still running.
+
+For example, after the first step, we can provide additional input:
+
+> What about how agents share information?
+
+This was not part of the original task query.
+
+The additional input is added to the agent's memory and can influence its next action. The agent then uses the new input and existing conversation history to continue execution.
+
+```python
+step_output = agent.run_step(
+    task.task_id,
+    input="What about how agents share information?"
+)
+```
+
+The agent uses this input to retrieve information about how agents communicate and share information in MetaGPT.
+
+We can inspect whether the current step is the last one:
+
+```python
+step_output.is_last
+```
+
+Once the task is complete, we can obtain the final response:
+
+```python
+response = agent.finalize_response(task.task_id)
+```
+
+This provides the final synthesized answer from the task's execution.
+
+## Key Takeaways
+
+- **Agent Worker:** Executes individual agent steps, selects tools, provides arguments, and decides whether further actions are required.
+- **Agent Runner:** Orchestrates the overall task, manages execution, tracks steps, and returns the final response.
+- **Reasoning Loop:** Allows an agent to break complex queries into multiple steps, execute tools, and use intermediate results to decide what to do next.
+- **`agent.query()`:** Provides a one-off query interface without preserving conversational state.
+- **`agent.chat()`:** Maintains conversational history across interactions using memory.
+- **Conversational Memory:** Allows the agent to use previous messages when deciding its next action.
+- **Low-Level Interface:** Allows developers to execute tasks step by step, inspect progress, and debug agent behavior.
+- **User Input Injection:** Allows additional instructions or feedback to be provided while a task is still executing.
+- **`agent.finalize_response()`:** Produces the final response after task execution.
+
+The main idea is that an agent is not limited to a single tool call. It can maintain state, execute multiple steps, reason over intermediate results, and adapt its execution based on additional user input.
