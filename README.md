@@ -486,3 +486,164 @@ This provides the final synthesized answer from the task's execution.
 - **`agent.finalize_response()`:** Produces the final response after task execution.
 
 The main idea is that an agent is not limited to a single tool call. It can maintain state, execute multiple steps, reason over intermediate results, and adapt its execution based on additional user input.
+
+# Agentic RAG with LlamaIndex — Multi-Document Agents
+
+## Overview
+
+In the previous lesson, we built an agent that can reason over a single document, execute multiple tool calls, and maintain conversational memory.
+
+In this lesson, we extend the agent to handle multiple documents.
+
+### Multiple Documents
+
+The basic approach is straightforward:
+
+1. Create a vector query engine and a summary query engine for each document.
+2. Wrap each query engine in a tool with an appropriate description.
+3. Combine all the tools into a single list and pass them to the function-calling agent.
+
+For example, with three papers, we have six tools in total:
+- A vector search tool for each paper.
+- A summary tool for each paper.
+
+The agent can then select the appropriate tools to answer questions about individual documents or multiple documents.
+
+For example:
+- Ask about the evaluation dataset used in LongLoRA and its evaluation results.
+- Ask for summaries of both Self-RAG and LongLoRA.
+
+The agent can call multiple tools sequentially and combine their outputs to synthesize the final response.
+
+## Scaling to Many Documents
+
+The previous approach becomes problematic as the number of documents increases.
+
+If we have 11 documents, we end up with 22 tools. With hundreds or thousands of documents, passing every tool definition to the LLM becomes impractical.
+
+This introduces several problems:
+
+- **Context window:** All tool definitions and descriptions consume tokens and may not fit in the LLM's context window.
+- **Cost and latency:** More tools mean larger prompts, increasing token usage and latency.
+- **Tool selection accuracy:** Having too many choices can confuse the LLM and make it harder to select the appropriate tool.
+
+### Solution: Tool Retrieval
+
+Instead of passing all available tools to the agent, we first retrieve a small set of relevant tools based on the user's query.
+
+This is similar to traditional RAG, but instead of retrieving relevant document chunks, we retrieve relevant tools.
+
+The workflow becomes:
+
+1. The user submits a query.
+2. We retrieve the most relevant tools for that query.
+3. We pass only those tools to the agent.
+4. The agent reasons over the selected tools, executes them, and synthesizes the final response.
+
+At its simplest, tool retrieval can use top-k vector search. However, more advanced retrieval techniques can also be used.
+
+## ObjectIndex and ObjectRetriever
+
+### ObjectIndex
+
+LlamaIndex provides an `ObjectIndex` abstraction to index Python objects, such as tools.
+
+Since tools are Python objects rather than ordinary text documents, we need a way to represent and index them.
+
+The ObjectIndex handles this by serializing objects into a string representation that can be indexed and retrieved, then returning the original objects when retrieved.
+
+In this example, we use a `VectorStoreIndex` as the underlying index and wrap it with an `ObjectIndex`.
+
+```python
+object_index = ObjectIndex.from_objects(
+    tools,
+    index_cls=VectorStoreIndex
+)
+```
+
+The tools are indexed using their associated information, such as their names and descriptions, allowing us to retrieve tools based on their relevance to a query.
+
+### ObjectRetriever
+
+We retrieve objects from an ObjectIndex using an `ObjectRetriever`.
+
+It calls the underlying retriever and returns the retrieved objects directly, rather than just returning text chunks.
+
+In this example, the retrieved objects are the original query tools.
+
+```python
+object_retriever = object_index.as_retriever(
+    similarity_top_k=5
+)
+```
+
+We can then retrieve relevant tools for a query:
+
+```python
+relevant_tools = object_retriever.retrieve(
+    "Tell me about the evaluation datasets used in MetaGPT and SWE-bench."
+)
+```
+
+The returned list contains the actual tool objects that can be passed to the agent.
+
+**Important:** The quality of tool retrieval depends on the embedding model and the information used to represent the tools.
+
+## Setting Up the Agent with Tool Retrieval
+
+Instead of passing all available tools directly to the agent, we provide it with a tool retriever.
+
+The agent retrieves the relevant tools for each query and uses only those tools during its reasoning process.
+
+We can also provide an optional system prompt to give the agent additional instructions about how it should reason or format its responses.
+
+```python
+agent_worker = FunctionCallingAgentWorker.from_tools(
+    tools=[],
+    tool_retriever=object_retriever,
+    llm=llm,
+    system_prompt="Additional instructions for the agent.",
+    verbose=True
+)
+
+agent = AgentRunner(agent_worker)
+```
+
+The exact agent construction depends on the LlamaIndex API version, but the important idea is that the agent receives a tool retriever instead of having to consider the entire tool collection in every interaction.
+
+## Examples
+
+### Comparing Evaluation Datasets
+
+**Query:**
+
+> Tell me about the evaluation datasets used in MetaGPT and compare them against SWE-bench.
+
+The agent retrieves relevant tools for both papers, calls their summary tools, and combines the results to produce a comparison.
+
+### Comparing Different Approaches
+
+**Query:**
+
+> Compare and contrast the approaches used in LongLoRA and LoftQ.
+
+The execution follows these steps:
+
+1. The agent retrieves relevant tools through the ObjectRetriever.
+2. It identifies tools associated with LongLoRA and LoftQ.
+3. It calls the LongLoRA summary tool to understand its approach.
+4. It calls the LoftQ summary tool to understand its approach.
+5. It combines both outputs to generate a comparison.
+
+This allows the agent to reason across multiple documents without having all available tools in its context.
+
+## Key Takeaways
+
+- **Multi-Document Agent:** Create query engines and corresponding tools for each document, then expose them to an agent.
+- **Tool Explosion:** As the number of documents increases, the number of tools grows, increasing prompt size, cost, latency, and the difficulty of tool selection.
+- **Tool Retrieval:** Instead of passing every tool to the LLM, retrieve a small set of relevant tools based on the user's query.
+- **ObjectIndex:** Allows Python objects, such as tools, to be indexed using LlamaIndex's indexing abstractions.
+- **ObjectRetriever:** Retrieves the original objects rather than just text chunks.
+- **Agent with Tool Retrieval:** Uses the retrieved tools to reason, execute operations, and synthesize the final response.
+
+The main idea is that **we apply RAG to the tools themselves**. Instead of retrieving relevant document chunks first, we retrieve the tools capable of accessing the relevant documents. The agent then uses those tools to retrieve information and synthesize the answer.
